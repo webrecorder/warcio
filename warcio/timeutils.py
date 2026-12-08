@@ -7,7 +7,7 @@ import re
 import time
 import calendar
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from email.utils import parsedate, formatdate
 
 #=================================================================
@@ -104,6 +104,11 @@ def datetime_to_http_date(the_datetime):
 
 def datetime_to_iso_date(the_datetime, use_micros=False):
     """
+    Format a datetime as a WARC/ISO date string.
+
+    A naive datetime is assumed to already be UTC. A timezone-aware
+    datetime is converted to UTC first, so the instant is preserved.
+
     >>> datetime_to_iso_date(datetime(2013, 12, 26, 10, 11, 12))
     '2013-12-26T10:11:12Z'
 
@@ -119,7 +124,28 @@ def datetime_to_iso_date(the_datetime, use_micros=False):
     >>> datetime_to_iso_date(datetime(2013, 12, 26, 10, 11, 12, 1), use_micros=True)
     '2013-12-26T10:11:12.000001Z'
 
+    # An aware UTC datetime formats the same as its naive equivalent
+    >>> datetime_to_iso_date(datetime(2013, 12, 26, 10, 11, 12, tzinfo=timezone.utc))
+    '2013-12-26T10:11:12Z'
+
+    >>> datetime_to_iso_date(datetime(2013, 12, 26, 10, 11, 12, 456789, tzinfo=timezone.utc), use_micros=True)
+    '2013-12-26T10:11:12.456789Z'
+
+    # An aware non-UTC datetime is converted, not relabelled
+    >>> datetime_to_iso_date(datetime(2013, 12, 26, 10, 11, 12, tzinfo=timezone(timedelta(hours=-8))))
+    '2013-12-26T18:11:12Z'
+
+    >>> datetime_to_iso_date(datetime(2013, 12, 26, 10, 11, 12, 456789, tzinfo=timezone(timedelta(hours=-8))), use_micros=True)
+    '2013-12-26T18:11:12.456789Z'
+
+    # Verify inverses
+    >>> x = '2013-12-26T10:11:12.456789Z'
+    >>> datetime_to_iso_date(iso_date_to_datetime(x, tz_aware=True), use_micros=True) == x
+    True
     """
+
+    if the_datetime.tzinfo is not None:
+        the_datetime = the_datetime.astimezone(timezone.utc).replace(tzinfo=None)
 
     if not use_micros:
         return the_datetime.strftime(ISO_DT)
