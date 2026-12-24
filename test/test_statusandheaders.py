@@ -237,3 +237,15 @@ def test_non_ascii_3():
 Custom-Header: %E2%80%9Cmax-age%3D31536000%E2%80%B3\r\n\
 \r\n\
 "
+
+
+def test_empty_header_membership():
+    headers = StatusAndHeadersParser(['HTTP/1.1']).parse(
+        StringIO('HTTP/1.1 200 OK\r\nX-Note:\r\nOther: foo\r\n\r\n')
+    )
+    assert headers.get_header('X-Note') == ''
+    assert 'x-note' in headers
+    assert 'Other' in headers
+    assert 'Missing' not in headers
+    headers.remove_header('X-Note')
+    assert 'X-Note' not in headers
