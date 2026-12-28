@@ -377,3 +377,21 @@ Content-Length: 1303\r\n'
         # record 2: b64 digest; record 3: b64 filename safe digest
         assert self._load_archive('example-digest.warc', offset=922, check_digests=True) == expected_t
         assert self._load_archive('example-digest.warc', offset=922, check_digests=False) == expected_t
+
+    def test_warc_quoted_string_escaped_newline(self):
+        noise0 = (
+            b'WARC/1.1\r\n'
+            b'WARC-Record-ID: <urn:uuid:fe4275e8-87bd-435c-a3ff-9586e86427be>\r\n'
+            b'WARC-Type: warcinfo\r\n'
+            b'Content-Length: 0\r\n'
+            b'WARC-Date: 2021-07-04T17:52:55Z\r\n'
+        )
+        signal = b'WARC-Filename: "foo\\\nbar"\r\n'
+        noise1 = b'\r\n\r\n\r\n'
+
+        stream = BytesIO(gzip.compress(noise0 + signal + noise1))
+        it = WARCIterator(stream)
+        records = list(it)
+        assert len(records) == 1
+        assert records[0].rec_headers.get_header('WARC-Filename') == 'foo\nbar'
+        assert it.err_count == 0
