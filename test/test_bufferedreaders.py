@@ -144,6 +144,17 @@ def test_brotli_very_small_chunk():
         assert x.read() == b'The quick brown fox jumps over the lazy dog' * 4096
 
 
+@pytest.mark.parametrize('limit', [7, 10, 11, 20])
+def test_readline_limit_across_multiple_blocks(limit):
+    data = b'0123456789\nsecond line\n'
+    expected = BytesIO(data)
+    reader = DecompressingBufferedReader(BytesIO(data), decomp_type=None, block_size=2)
+
+    assert reader.readline(limit) == expected.readline(limit)
+    assert reader.readline() == expected.readline()
+    assert reader.read() == expected.read()
+
+
 # Compression
 def test_compress_mix():
     x = DecompressingBufferedReader(BytesIO(compress('ABC') + b'123'), decomp_type = 'gzip')

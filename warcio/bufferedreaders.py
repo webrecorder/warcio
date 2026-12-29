@@ -198,12 +198,14 @@ class BufferedReader(object):
         if self.empty():
             return b''
 
-        linebuff = self.buff.readline(length)
+        chunk = self.buff.readline(length)
+        if chunk.endswith(b'\n'):
+            return chunk
 
-        # we may be at a boundary
-        while not linebuff.endswith(b'\n'):
+        parts = [chunk]
+        while not chunk.endswith(b'\n'):
             if length:
-                length -= len(linebuff)
+                length -= len(chunk)
                 if length <= 0:
                     break
 
@@ -212,9 +214,10 @@ class BufferedReader(object):
             if self.empty():
                 break
 
-            linebuff += self.buff.readline(length)
+            chunk = self.buff.readline(length)
+            parts.append(chunk)
 
-        return linebuff
+        return b''.join(parts)
 
     def tell(self):
         return self.num_read
