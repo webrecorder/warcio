@@ -42,9 +42,6 @@ class BaseWARCWriter(RecordBuilder):
         if self.gzip:
             out = GzippingWrapper(out)
 
-        if record.http_headers:
-            record.http_headers.compute_headers_buffer(self.header_filter)
-
         # Content-Length is None/unknown
         # Fix record by: buffering and recomputing all digests and length
         # (since no length, can't trust existing digests)
@@ -73,7 +70,7 @@ class BaseWARCWriter(RecordBuilder):
             http_headers_only = False
 
         # compute Content-Length
-        if record.http_headers and record.payload_length >= 0:
+        if (record.http_headers or getattr(record, '_original_http_headers', None)) and record.payload_length >= 0:
             actual_len = 0
 
             if record.http_headers:

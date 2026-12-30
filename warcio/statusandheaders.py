@@ -229,9 +229,10 @@ class StatusAndHeadersParser(object):
     Parser which consumes a stream support readline() to read
     status and headers and return a StatusAndHeaders object
     """
-    def __init__(self, statuslist, verify=True):
+    def __init__(self, statuslist, verify=True, save_raw=False):
         self.statuslist = statuslist
         self.verify = verify
+        self.save_raw = save_raw
 
     def parse(self, stream, full_statusline=None):
         """
@@ -245,7 +246,14 @@ class StatusAndHeadersParser(object):
         if full_statusline is None:
             full_statusline = stream.readline()
 
-        full_statusline = self.decode_header(full_statusline)
+        raw = [] if self.save_raw else None
+
+        def decode(line):
+            if raw is not None:
+                raw.append(line)
+            return self.decode_header(line)
+
+        full_statusline = decode(full_statusline)
 
         statusline, total_read = _strip_count(full_statusline, 0)
 
@@ -271,7 +279,7 @@ class StatusAndHeadersParser(object):
         else:
             protocol_status = statusline.split(' ', 1)
 
-        line, total_read = _strip_count(self.decode_header(stream.readline()), total_read)
+        line, total_read = _strip_count(decode(stream.readline()), total_read)
         while line:
             result = line.split(':', 1)
             if len(result) == 2:
@@ -280,16 +288,15 @@ class StatusAndHeadersParser(object):
             else:
                 name = result[0]
                 value = None
+                raw = None  # Don't reintroduce a malformed field on write.
 
-            next_line, total_read = _strip_count(self.decode_header(stream.readline()),
-                                                 total_read)
+            next_line, total_read = _strip_count(decode(stream.readline()), total_read)
 
             # append continuation lines, if any
             while next_line and next_line.startswith((' ', '\t')):
                 if value is not None:
                     value += next_line
-                next_line, total_read = _strip_count(self.decode_header(stream.readline()),
-                                                     total_read)
+                next_line, total_read = _strip_count(decode(stream.readline()), total_read)
 
             if value is not None:
                 header = (name, value)
@@ -302,10 +309,14 @@ class StatusAndHeadersParser(object):
         else:
             statusline = ''
 
-        return StatusAndHeaders(statusline=statusline,
-                                headers=headers,
-                                protocol=protocol_status[0],
-                                total_len=total_read)
+        parsed = StatusAndHeaders(statusline=statusline, headers=headers,
+                                  protocol=protocol_status[0], total_len=total_read)
+        # Leave headers_buff lazy. Incomplete fields, non-ASCII values and
+        # normalized protocols still need to go through the regular serializer.
+        if (raw and all(isinstance(s, bytes) and s.endswith(b'\n') and s.isascii() for s in raw)
+                and full_statusline.startswith(parsed.protocol)):
+            parsed._raw_headers = b''.join(raw)
+        return parsed
 
     @staticmethod
     def split_prefix(key, prefixs):
