@@ -7,6 +7,7 @@ from warcio.recordbuilder import RecordBuilder
 from warcio.recordloader import ArcWarcRecordLoader
 from warcio.archiveiterator import ArchiveIterator
 from warcio.bufferedreaders import DecompressingBufferedReader
+from warcio.utils import Digester
 
 from . import get_test_file
 
@@ -783,6 +784,107 @@ class TestWarcWriter(object):
 
         validate_warcinfo(records[0])
 
+    def _http_record(self, headers, template=RESPONSE_RECORD):
+        record = ArcWarcRecordLoader().parse_record_stream(BytesIO(template.encode('ascii')))
+        block = headers + record.raw_stream.read()
+        digest = Digester('sha256')
+        digest.update(block)
+        record.rec_headers['WARC-Block-Digest'] = str(digest)
+        record.rec_headers['Content-Length'] = str(len(block))
+        return record.rec_headers.to_bytes() + block + b'\r\n\r\n'
+
+    @pytest.mark.parametrize('template, headers', [
+        (RESPONSE_RECORD, b'HTTP/1.1 200 \r\nContent-Length: 9\r\n\r\n'),
+        (RESPONSE_RECORD, b'HTTP/1.1 200 OK\nX-Test:\t one \t\n two\n\n'),
+        (REQUEST_RECORD, b'GET / HTTP/1.1\r\nHost:example.com\r\n\r\n'),
+    ], ids=['status-space', 'folded-fields', 'request'])
+    def test_copy_http_headers_verbatim(self, template, headers, is_gzip):
+        source = self._http_record(headers, template)
+        writer = BufferWARCWriter(gzip=is_gzip)
+        writer._create_temp_file = lambda: pytest.fail('unchanged records should not be buffered')
+        for record in ArchiveIterator(BytesIO(source), check_digests='raise'):
+            assert record.http_headers.headers_buff is None
+            writer.write_record(record)
+
+        assert DecompressingBufferedReader(writer.get_stream()).read() == source
+        copied, = ArchiveIterator(writer.get_stream(), check_digests='raise')
+        assert copied.digest_checker.passed
+
+    @pytest.mark.parametrize('edit, expected', [
+        ('status', b'HTTP/1.1 201 Created\r\nX-Test: old\r\n\r\n'),
+        ('field', b'HTTP/1.1 200 OK\r\nX-Test: new\r\n\r\n'),
+        ('replace', b'HTTP/1.1 200 OK\r\nX-Test: old\r\n\r\n'),
+        ('filter', b'HTTP/1.1 200 OK\r\n\r\n'),
+    ])
+    def test_copy_edited_http_headers(self, edit, expected):
+        source = self._http_record(b'HTTP/1.1 200 OK\r\nX-Test:\told\r\n\r\n')
+        record = next(ArchiveIterator(BytesIO(source), check_digests='raise'))
+        writer = BufferWARCWriter(gzip=False)
+        if edit == 'status':
+            record.http_headers.statusline = '201 Created'
+        elif edit == 'field':
+            record.http_headers.headers[0] = ('X-Test', 'new')
+        elif edit == 'replace':
+            record.http_headers = StatusAndHeaders('200 OK', [('X-Test', 'old')], protocol='HTTP/1.1')
+        else:
+            writer.header_filter = lambda header: None
+        writer.write_record(record)
+
+        assert writer.get_contents() == self._http_record(expected)
+        copied, = ArchiveIterator(writer.get_stream(), check_digests='raise')
+        assert copied.digest_checker.passed
+
+    def test_remove_http_headers(self):
+        source = self._http_record(b'HTTP/1.1 200 OK\r\nX-Test: old\r\n\r\n')
+        record = next(ArchiveIterator(BytesIO(source)))
+        record.http_headers = None
+        writer = BufferWARCWriter(gzip=False)
+        writer.write_record(record)
+        assert writer.get_contents() == self._http_record(b'')
+
+    def test_copy_normalized_protocol(self):
+        source = self._http_record(b'http/1.1 200 OK\r\n\r\n')
+        record = ArcWarcRecordLoader(verify_http=True).parse_record_stream(BytesIO(source))
+        writer = BufferWARCWriter(gzip=False)
+        writer.write_record(record)
+        assert writer.get_contents() == self._http_record(b'HTTP/1.1 200 OK\r\n\r\n')
+
+    def test_copy_after_undoing_edit(self):
+        source = self._http_record(b'HTTP/1.1 200 OK\r\nX-Test: old\r\n\r\n')
+        record = next(ArchiveIterator(BytesIO(source)))
+        writer = BufferWARCWriter(gzip=False)
+        record.http_headers.replace_header('X-Test', 'new')
+        writer.ensure_digest(record)
+        record.http_headers.replace_header('X-Test', 'old')
+        writer.write_record(record)
+        assert writer.get_contents() == source
+
+    def test_copy_filtered_then_unfiltered(self):
+        source = self._http_record(b'HTTP/1.1 200 \r\nX-Test: old\r\n\r\n')
+        record = next(ArchiveIterator(BytesIO(source)))
+        record.raw_stream = BytesIO(record.raw_stream.read())
+        filtered = BufferWARCWriter(gzip=False, header_filter=lambda header: None)
+        filtered.write_record(record)
+        record.raw_stream.seek(0)
+        writer = BufferWARCWriter(gzip=False)
+        writer.write_record(record)
+        assert writer.get_contents() == source
+
+    def test_create_record_header_buffer_is_lazy(self):
+        data = b'HTTP/1.1 200 \r\nX-Test: old\r\n\r\nbody'
+        writer = BufferWARCWriter(gzip=False)
+        record = writer.create_warc_record('http://example.org/', 'response',
+                                           payload=BytesIO(data), length=len(data))
+        assert record.http_headers.headers_buff is None
+
+    def test_copy_revisit_with_header_filter(self):
+        source = self._http_record(b'HTTP/1.1 200 OK\r\nX-Test: old\r\n\r\n', REVISIT_RECORD_2)
+        record = next(ArchiveIterator(BytesIO(source)))
+        writer = BufferWARCWriter(gzip=False, header_filter=lambda header: None)
+        writer._create_temp_file = lambda: pytest.fail('revisits have no payload to buffer')
+        writer.write_record(record)
+        assert writer.get_contents() == self._http_record(b'HTTP/1.1 200 OK\r\n\r\n', REVISIT_RECORD_2)
+
     def test_utf8_rewrite_content_adjust(self):
         UTF8_PAYLOAD = u'\
 HTTP/1.0 200 OK\r\n\
@@ -803,7 +905,7 @@ WARC-Record-ID: <urn:uuid:12345678-feb0-11e6-8f83-68a86d1772ce>\r\n\
 WARC-Target-URI: http://example.com/\r\n\
 WARC-Date: 2000-01-01T00:00:00Z\r\n\
 WARC-Payload-Digest: sha1:B6QJ6BNJ3R4B23XXMRKZKHLPGJY2VE4O\r\n\
-WARC-Block-Digest: sha1:KMUABC6URWIQ7QXCZDQ5FS6WIBBFRORR\r\n\
+WARC-Block-Digest: sha1:Z5JFKBBUMWKMPJUZF2KDTVDR2VQ6I5HQ\r\n\
 Content-Type: application/http; msgtype=response\r\n\
 Content-Length: {0}\r\n\
 \r\n\
@@ -813,7 +915,8 @@ Content-Length: {0}\r\n\
 
         assert(content_length == 226)
 
-        record = ArcWarcRecordLoader().parse_record_stream(BytesIO(UTF8_RECORD.encode('utf-8')))
+        record = ArcWarcRecordLoader().parse_record_stream(BytesIO(UTF8_RECORD.encode('utf-8')),
+                                                          check_digests='raise')
 
         writer = BufferWARCWriter(gzip=False)
         writer.write_record(record)
@@ -821,7 +924,7 @@ Content-Length: {0}\r\n\
         raw_buff = writer.get_contents()
         assert raw_buff.decode('utf-8') == RESPONSE_RECORD_UNICODE_HEADERS
 
-        for record in ArchiveIterator(writer.get_stream()):
+        for record in ArchiveIterator(writer.get_stream(), check_digests='raise'):
             assert record.length == 268
 
     def test_identity(self):

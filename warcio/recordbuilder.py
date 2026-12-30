@@ -155,22 +155,57 @@ class RecordBuilder(object):
     def _make_warc_date(cls, use_micros=False):
         return datetime_to_iso_date(datetime.now(timezone.utc).replace(tzinfo=None), use_micros=use_micros)
 
-    def ensure_digest(self, record, block=True, payload=True):
-        if block:
-            if record.rec_headers.get_header('WARC-Block-Digest'):
-                block = False
+    def _prepare_block(self, record):
+        """Serialize the HTTP headers and decide whether the block needs a new digest."""
+        original = getattr(record, '_original_http_headers', None)
+        headers = record.http_headers
+        if headers:
+            if (original and original.raw and not self.header_filter and headers is original.source and
+                    headers.protocol == original.protocol and headers.statusline == original.statusline and
+                    headers.headers == original.fields):
+                headers.headers_buff = original.raw
+            else:
+                headers.compute_headers_buffer(self.header_filter)
 
+        digest = record.rec_headers.get_header('WARC-Block-Digest')
+        if not digest:
+            return self._create_digester()
+        current = headers.headers_buff if headers else b''
+        if getattr(record, '_digested_headers', current) == current:
+            return None
+
+        # A filter, edit or percent-encoding changed the bytes covered by the digest.
+        try:
+            return Digester(digest.partition(':')[0])
+        except ValueError:
+            return self._create_digester()
+
+    @staticmethod
+    def _set_block_digest(record, digester):
+        record.rec_headers.replace_header('WARC-Block-Digest', str(digester))
+        # A later write may use a different filter, or restore the original headers.
+        record._digested_headers = record.http_headers.headers_buff if record.http_headers else b''
+
+    def ensure_digest(self, record, block=True, payload=True):
         if payload:
             if (record.rec_headers.get_header('WARC-Payload-Digest') or
                 (record.rec_type in self.NO_PAYLOAD_DIGEST_TYPES)):
                 payload = False
 
-        block_digester = self._create_digester() if block else None
+        block_digester = self._prepare_block(record) if block else None
         payload_digester = self._create_digester() if payload else None
 
         has_length = (record.length is not None)
 
         if not block_digester and not payload_digester and has_length:
+            return
+
+        if block_digester and record.http_headers:
+            block_digester.update(record.http_headers.headers_buff)
+
+        # Revisit records contain only the HTTP headers, never the original payload.
+        if block_digester and not payload_digester and record.rec_type == 'revisit' and has_length:
+            self._set_block_digest(record, block_digester)
             return
 
         temp_file = None
@@ -182,11 +217,6 @@ class RecordBuilder(object):
         except:
             pos = 0
             temp_file = self._create_temp_file()
-
-        if block_digester and record.http_headers:
-            if not record.http_headers.headers_buff:
-                record.http_headers.compute_headers_buffer(self.header_filter)
-            block_digester.update(record.http_headers.headers_buff)
 
         for buf in self._iter_stream(record.raw_stream):
             if block_digester:
@@ -210,7 +240,7 @@ class RecordBuilder(object):
             record.rec_headers.add_header('WARC-Payload-Digest', str(payload_digester))
 
         if block_digester:
-            record.rec_headers.add_header('WARC-Block-Digest', str(block_digester))
+            self._set_block_digest(record, block_digester)
 
     @staticmethod
     def _iter_stream(stream):

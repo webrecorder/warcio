@@ -1,3 +1,5 @@
+from collections import namedtuple
+
 from warcio.statusandheaders import StatusAndHeaders
 from warcio.statusandheaders import StatusAndHeadersParser
 from warcio.statusandheaders import StatusAndHeadersParserException
@@ -15,6 +17,8 @@ from six.moves import zip
 import logging
 logger = logging.getLogger(__name__)
 
+_HTTPHeaderSnapshot = namedtuple('_HTTPHeaderSnapshot', 'source protocol statusline fields raw')
+
 
 #=================================================================
 class ArcWarcRecord(object):
@@ -23,6 +27,9 @@ class ArcWarcRecord(object):
          self.http_headers, self.content_type, self.length) = args
         self.payload_length = kwargs.get('payload_length', -1)
         self.digest_checker = kwargs.get('digest_checker')
+        self._original_http_headers = kwargs.get('original_http_headers')
+        if self._original_http_headers is not None:
+            self._digested_headers = self._original_http_headers.raw
 
     def content_stream(self):
         if not self.http_headers:
@@ -70,9 +77,9 @@ class ArcWarcRecordLoader(object):
             self.arc_parser = ARCHeadersParser()
 
         self.warc_parser = StatusAndHeadersParser(self.WARC_TYPES)
-        self.http_parser = StatusAndHeadersParser(self.HTTP_TYPES, verify_http)
+        self.http_parser = StatusAndHeadersParser(self.HTTP_TYPES, verify_http, save_raw=True)
 
-        self.http_req_parser = StatusAndHeadersParser(self.HTTP_VERBS, verify_http)
+        self.http_req_parser = StatusAndHeadersParser(self.HTTP_VERBS, verify_http, save_raw=True)
 
     def parse_record_stream(self, stream,
                             statusline=None,
@@ -140,14 +147,20 @@ class ArcWarcRecordLoader(object):
                                                                          length=length)
 
         http_headers = None
+        original = None
         payload_length = -1
 
         # load http headers if parsing
         if not no_record_parse:
             start = stream.tell()
             http_headers = self.load_http_headers(rec_type, uri, stream, length)
-            if length and http_headers:
-                payload_length = length - (stream.tell() - start)
+            if http_headers:
+                if length:
+                    payload_length = length - (stream.tell() - start)
+                # The public list can be edited directly, including in-place.
+                original = _HTTPHeaderSnapshot(http_headers, http_headers.protocol,
+                                               http_headers.statusline, http_headers.headers[:],
+                                               getattr(http_headers, '_raw_headers', None))
 
         # generate validate http headers (eg. for replay)
         if not http_headers and ensure_http_headers:
@@ -158,7 +171,8 @@ class ArcWarcRecordLoader(object):
 
         return ArcWarcRecord(the_format, rec_type,
                              rec_headers, stream, http_headers,
-                             content_type, length, payload_length=payload_length, digest_checker=digest_checker)
+                             content_type, length, payload_length=payload_length,
+                             digest_checker=digest_checker, original_http_headers=original)
 
     def wrap_digest_verifying_stream(self, stream, rec_type, rec_headers, digest_checker, length=None):
         payload_digest = rec_headers.get_header('WARC-Payload-Digest')
