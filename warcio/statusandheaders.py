@@ -271,7 +271,10 @@ class StatusAndHeadersParser(object):
         else:
             protocol_status = statusline.split(' ', 1)
 
-        line, total_read = _strip_count(self.decode_header(stream.readline()), total_read)
+        is_warc = protocol_status[0].upper().startswith('WARC/')
+
+        raw_line = self.decode_header(stream.readline())
+        line, total_read = _strip_count(raw_line, total_read)
         while line:
             result = line.split(':', 1)
             if len(result) == 2:
@@ -281,20 +284,33 @@ class StatusAndHeadersParser(object):
                 name = result[0]
                 value = None
 
-            next_line, total_read = _strip_count(self.decode_header(stream.readline()),
-                                                 total_read)
+            curr_raw = raw_line
+            raw_next_line = self.decode_header(stream.readline())
+            next_line, total_read = _strip_count(raw_next_line, total_read)
 
             # append continuation lines, if any
-            while next_line and next_line.startswith((' ', '\t')):
-                if value is not None:
-                    value += next_line
-                next_line, total_read = _strip_count(self.decode_header(stream.readline()),
-                                                     total_read)
+            while next_line:
+                if (is_warc and value is not None and
+                        self._ends_with_escaped_lf_in_quoted_string(value, curr_raw)):
+                    value += '\n' + next_line
+                    curr_raw = raw_next_line
+                elif next_line.startswith((' ', '\t')):
+                    if value is not None:
+                        value += next_line
+                    curr_raw = raw_next_line
+                else:
+                    break
+
+                raw_next_line = self.decode_header(stream.readline())
+                next_line, total_read = _strip_count(raw_next_line, total_read)
 
             if value is not None:
+                if is_warc:
+                    value = self._decode_quoted_string(value)
                 header = (name, value)
                 headers.append(header)
 
+            raw_line = raw_next_line
             line = next_line
 
         if len(protocol_status) > 1:
@@ -306,6 +322,56 @@ class StatusAndHeadersParser(object):
                                 headers=headers,
                                 protocol=protocol_status[0],
                                 total_len=total_read)
+
+    @staticmethod
+    def _ends_with_escaped_lf_in_quoted_string(value, raw_line):
+        """
+        Return True if raw_line ended with a backslash-escaped LF inside an
+        unterminated quoted-string in value.
+        """
+        if not value or not raw_line.endswith('\\\n'):
+            return False
+
+        in_quoted_string = False
+        escaped = False
+        for char in value:
+            if escaped:
+                escaped = False
+            elif char == '\\' and in_quoted_string:
+                escaped = True
+            elif char == '"':
+                in_quoted_string = not in_quoted_string
+
+        return in_quoted_string and escaped
+
+    @staticmethod
+    def _decode_quoted_string(value):
+        """
+        If value is a single complete WARC quoted-string, remove the
+        surrounding quotes and unescape quoted-pair sequences.
+        """
+        if len(value) < 2 or value[0] != '"' or value[-1] != '"':
+            return value
+
+        chars = []
+        escaped = False
+        last_idx = len(value) - 1
+        for idx in range(1, last_idx):
+            char = value[idx]
+            if escaped:
+                chars.append(char)
+                escaped = False
+            elif char == '\\':
+                escaped = True
+            elif char == '"':
+                return value
+            else:
+                chars.append(char)
+
+        if escaped:
+            return value
+
+        return ''.join(chars)
 
     @staticmethod
     def split_prefix(key, prefixs):

@@ -237,3 +237,63 @@ def test_non_ascii_3():
 Custom-Header: %E2%80%9Cmax-age%3D31536000%E2%80%B3\r\n\
 \r\n\
 "
+
+
+def test_warc_quoted_string_escaped_newline():
+    headers = (
+        'WARC/1.1\r\n'
+        'WARC-Filename: "foo\\\nbar"\r\n'
+        'Content-Length: 0\r\n'
+        '\r\n'
+    )
+    res = StatusAndHeadersParser(['WARC/1.1']).parse(StringIO(headers))
+    assert res.get_header('WARC-Filename') == 'foo\nbar'
+    assert res.get_header('Content-Length') == '0'
+
+
+def test_warc_quoted_string_edge_cases():
+    headers = (
+        'WARC/1.1\r\n'
+        'WARC-Filename: "a\\"b\\\\c\\\nd\\\r\\\n   e\\\n\\\nf: g"\r\n'
+        'X-Simple: "plain.warc.gz"\r\n'
+        'X-Empty: ""\r\n'
+        'X-Trailing-Backslash: "foo\\\\"\r\n'
+        'X-Escaped-Backslash-Newline: "foo\\\\\\\nbar"\r\n'
+        'X-Folded: "hello\r\n'
+        ' world"\r\n'
+        'X-Two-Quoted: "first" "second"\r\n'
+        'X-Unclosed: "unterminated\r\n'
+        'X-Escaped-End-Quote: "unterminated\\"\r\n'
+        'Content-Type: text/plain;\r\n'
+        ' param="foo\\\nbar"\r\n'
+        'Content-Length: 0\r\n'
+        '\r\n'
+    )
+    res = StatusAndHeadersParser(['WARC/1.1']).parse(StringIO(headers))
+    assert res.get_header('WARC-Filename') == 'a"b\\c\nd\r\n   e\n\nf: g'
+    assert res.get_header('X-Simple') == 'plain.warc.gz'
+    assert res.get_header('X-Empty') == ''
+    assert res.get_header('X-Trailing-Backslash') == 'foo\\'
+    assert res.get_header('X-Escaped-Backslash-Newline') == 'foo\\\nbar'
+    assert res.get_header('X-Folded') == 'hello world'
+    assert res.get_header('X-Two-Quoted') == '"first" "second"'
+    assert res.get_header('X-Unclosed') == '"unterminated'
+    assert res.get_header('X-Escaped-End-Quote') == '"unterminated\\"'
+    assert res.get_header('Content-Type') == 'text/plain; param="foo\\\nbar"'
+    assert res.get_header('Content-Length') == '0'
+
+
+def test_http_quoted_headers_unchanged():
+    headers = (
+        'HTTP/1.1 200 OK\r\n'
+        'ETag: "359670651"\r\n'
+        'Content-Type: text/html; charset="utf-8"\r\n'
+        'X-Broken: "unclosed\r\n'
+        'Content-Length: 10\r\n'
+        '\r\n'
+    )
+    res = StatusAndHeadersParser(['HTTP/1.1']).parse(StringIO(headers))
+    assert res.get_header('ETag') == '"359670651"'
+    assert res.get_header('Content-Type') == 'text/html; charset="utf-8"'
+    assert res.get_header('X-Broken') == '"unclosed'
+    assert res.get_header('Content-Length') == '10'
